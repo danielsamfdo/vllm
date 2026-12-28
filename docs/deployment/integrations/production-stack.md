@@ -19,8 +19,8 @@ The standard vLLM production stack is installed using a Helm chart. You can run 
 To install the vLLM production stack, run the following commands on your desktop:
 
 ```bash
-sudo helm repo add vllm https://vllm-project.github.io/production-stack
-sudo helm install vllm vllm/vllm-stack -f tutorials/assets/values-01-minimal-example.yaml
+helm repo add vllm https://vllm-project.github.io/production-stack
+helm install vllm vllm/vllm-stack -f tutorials/assets/values-01-minimal-example.yaml
 ```
 
 This will instantiate a vLLM-production-stack-based deployment named `vllm` that runs a small LLM (Facebook opt-125M model).
@@ -30,7 +30,7 @@ This will instantiate a vLLM-production-stack-based deployment named `vllm` that
 Monitor the deployment status using:
 
 ```bash
-sudo kubectl get pods
+kubectl get pods
 ```
 
 And you will see that pods for the `vllm` deployment will transit to `Running` state.
@@ -49,7 +49,7 @@ vllm-opt125m-deployment-vllm-84dfc9bd7-vb9bs   1/1     Running   0          2m38
 Forward the `vllm-router-service` port to the host machine:
 
 ```bash
-sudo kubectl port-forward svc/vllm-router-service 30080:80
+kubectl port-forward svc/vllm-router-service 30080:80
 ```
 
 And then you can send out a query to the OpenAI-compatible API to check the available models:
@@ -110,7 +110,7 @@ curl -X POST http://localhost:30080/v1/completions \
 To remove the deployment, run:
 
 ```bash
-sudo helm uninstall vllm
+helm uninstall vllm
 ```
 
 ---
@@ -156,3 +156,129 @@ In this YAML configuration:
 
 !!! tip
     vLLM production stack offers many more features (*e.g.* CPU offloading and a wide range of routing algorithms). Please check out these [examples and tutorials](https://github.com/vllm-project/production-stack/tree/main/tutorials) and our [repo](https://github.com/vllm-project/production-stack) for more details!
+
+### Passing vLLM serving arguments
+
+The minimal example above sets no vLLM serving flags, so every engine
+default applies. Per-model flags go under `vllmConfig` in that model's
+`modelSpec` entry; the chart renders each key into the corresponding
+`vllm serve` argument:
+
+| `vllmConfig` key | Rendered flag |
+|---|---|
+| `enablePrefixCaching` | `--enable-prefix-caching` / `--no-enable-prefix-caching` |
+| `enableChunkedPrefill` | `--enable-chunked-prefill` / `--no-enable-chunked-prefill` |
+| `maxModelLen` | `--max-model-len` |
+| `maxNumSeqs` | `--max-num-seqs` |
+| `gpuMemoryUtilization` | `--gpu-memory-utilization` |
+| `tensorParallelSize` | `--tensor-parallel-size` |
+| `dtype` | `--dtype` |
+
+Anything without a dedicated key goes in `vllmConfig.extraArgs`, a list
+appended to the engine command line after the templated flags. For
+example, to cap context length and concurrency on a real model instead
+of the opt-125m smoke test:
+
+```yaml
+servingEngineSpec:
+  modelSpec:
+  - name: "llama3"
+    repository: "vllm/vllm-openai"
+    tag: "latest"
+    modelURL: "meta-llama/Llama-3.1-8B-Instruct"
+    replicaCount: 2
+    requestCPU: 10
+    requestMemory: "16Gi"
+    requestGPU: 1
+    pvcStorage: "50Gi"
+    vllmConfig:
+      enablePrefixCaching: true
+      maxModelLen: 16384
+      maxNumSeqs: 64
+      gpuMemoryUtilization: 0.9
+      extraArgs: ["--max-num-batched-tokens", "8192"]
+```
+
+The numbers above are illustrative starting points, not a sizing
+recommendation for any particular GPU. Two details are easy to miss:
+
+* Once a `vllmConfig` block exists, an omitted or `false`
+  `enablePrefixCaching` renders `--no-enable-prefix-caching`
+  explicitly. If you want prefix caching, set it to `true`; adding an
+  unrelated key such as `maxModelLen` alone turns it off.
+* Do not set the same flag through both a dedicated key and
+  `extraArgs` (for example `gpuMemoryUtilization` and
+  `--gpu-memory-utilization` in `extraArgs`). The command line then
+  carries it twice and which value takes effect is not obvious from
+  the values file.
+
+### Sizing replicas and the KV cache
+
+`replicaCount` and the `vllmConfig` limits control different layers.
+Continuous batching inside one replica already multiplexes concurrent
+requests up to `maxNumSeqs`; adding replicas adds whole engines, each
+with its own model weights and its own KV cache. Prefix/KV cache state
+is not shared across replicas (unless you additionally configure KV
+offloading/sharing such as LMCache), so a new replica starts cold and
+only helps once the router sends it traffic it can warm up on.
+
+Size one replica first, then scale out:
+
+* `maxModelLen` is a per-request ceiling, not a reservation, but the
+  KV cache must hold the tokens of every concurrently running
+  sequence. Long prompts therefore saturate a replica at far fewer
+  than `maxNumSeqs` sequences. Lower `maxModelLen` to the longest
+  context you actually serve rather than the model's maximum.
+* `gpuMemoryUtilization` bounds how much GPU memory the engine may
+  use; what remains after weights and activations is the KV cache
+  pool. Raising it grows the pool but leaves less headroom, so
+  validate under load instead of copying a value from an example.
+* Watch `vllm:kv_cache_usage_perc` and `vllm:num_requests_waiting`
+  per replica. KV usage pinned near 1.0 with a growing waiting queue
+  means the replica is cache-bound: reduce `maxModelLen` or
+  `maxNumSeqs`, raise `gpuMemoryUtilization` if headroom allows, or
+  add replicas. A waiting queue with low KV usage points elsewhere
+  (compute-bound prefill/decode, or the router).
+
+### Verifying prefix-aware routing actually hits
+
+Prefix-aware routing only pays off when three things line up: at
+least two replicas, prefix caching enabled on the engines, and the
+router configured to use it. The router side is
+`routerSpec.routingLogic: "prefixaware"` (the chart default is
+`"roundrobin"`, which ignores cache state):
+
+```yaml
+routerSpec:
+  routingLogic: "prefixaware"
+```
+
+To check it is working rather than assume it:
+
+1. Send a request with a long, distinctive prompt through the router
+   (`svc/vllm-router-service`), then send a second request that
+   shares that prompt as a prefix and extends it.
+2. Scrape each engine's `/metrics` before and after. On the replica
+   that served the first request, `vllm:prefix_cache_hits` should
+   increase on the second request; `vllm:prefix_cache_queries` is the
+   denominator for a hit rate. If hits stay flat, the second request
+   landed on a different (cold) replica or prefix caching is off.
+3. Keep prompts byte-identical up to the shared prefix. Timestamps,
+   request IDs, or reordered system-prompt text near the start break
+   the common prefix, and no routing policy can reuse cache that does
+   not match.
+
+If routing still looks random, confirm the values actually applied
+with `helm get values vllm` (in particular that `routingLogic` sits
+under `routerSpec`, not `servingEngineSpec`) and check the router
+pod logs.
+
+### A note on `sudo`
+
+The `helm` and `kubectl` commands on this page do not need `sudo`:
+both are ordinary user-level clients that talk to the Kubernetes API
+using your kubeconfig. The upstream production-stack tutorials run
+them without `sudo`. Reserve `sudo` for host-level setup steps (for
+example installing Kubernetes itself on a bare-metal GPU machine),
+and if `kubectl` only works under `sudo`, fix the kubeconfig file
+ownership/permissions instead of prefixing every command.
