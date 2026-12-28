@@ -134,6 +134,113 @@ lm_eval --model vllm \
 !!! note
     Quantized models can be sensitive to the presence of the `bos` token. Make sure to include the `add_bos_token=True` argument when running evaluations.
 
+## Serving a Pre-Quantized INT8 Checkpoint
+
+You do not need to run calibration yourself to deploy INT8 W8A8.
+Checkpoints in the collection linked above (for example
+`RedHatAI/Meta-Llama-3.1-8B-Instruct-quantized.w8a8`) already carry a
+`quantization_config` in `config.json` with
+`"quant_method": "compressed-tensors"` and `"format": "int-quantized"`,
+so vLLM detects the scheme from the checkpoint and no `--quantization`
+flag is needed:
+
+```bash
+vllm serve RedHatAI/Meta-Llama-3.1-8B-Instruct-quantized.w8a8
+```
+
+The same applies to a local directory produced by the quantization
+walkthrough above:
+
+```bash
+vllm serve ./Meta-Llama-3-8B-Instruct-W8A8-Dynamic-Per-Token
+```
+
+Verify the server registered the model, then run a smoke request.
+Listing confirms registration, not that INT8 kernels are executing, so
+also check the startup log for the selected backends and for any
+activation-quantization fallback warning (see Troubleshooting):
+
+```bash
+curl http://localhost:8000/v1/models
+
+curl http://localhost:8000/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "RedHatAI/Meta-Llama-3.1-8B-Instruct-quantized.w8a8",
+    "messages": [{"role": "user", "content": "Say hello in one sentence."}],
+    "max_tokens": 32
+  }'
+```
+
+## Choosing INT8 W8A8 vs FP8 W8A8 vs INT4 (AWQ/GPTQ)
+
+| | INT8 W8A8 (this page) | FP8 W8A8 | INT4 W4A16 (AWQ/GPTQ) |
+| --- | --- | --- | --- |
+| Weights / activations | 8-bit int / 8-bit int | 8-bit float / 8-bit float | 4-bit int / 16-bit |
+| Weight memory vs BF16 | ~1/2 | ~1/2 | ~1/4 |
+| Hardware for 8-bit compute | NVIDIA Turing/Ampere/Ada/Hopper; **not** Blackwell (cc >= 10.0) | NVIDIA Ada/Hopper/Blackwell (cc >= 8.9); Turing/Ampere run weight-only W8A16 | Ampere and newer |
+| Calibration | Yes: SmoothQuant + GPTQ recipe above | Dynamic scheme needs no calibration data | Yes |
+| Typical reason to pick it | Ampere/Turing fleets (e.g. A100, A10, T4-class) with no FP8 tensor cores, where 8-bit activation compute still accelerates prefill and large-batch decode | H100/H200/B200 or L40S fleets: same memory saving, native FP8 tensor cores, simpler calibration | Memory or single-stream latency is the binding constraint and the larger accuracy risk of 4-bit weights is acceptable |
+
+Rules of thumb:
+
+- On Hopper/Blackwell, prefer [FP8](fp8.md): INT8 offers no memory
+  advantage there and is unsupported on Blackwell.
+- On Ampere, INT8 W8A8 is the option that keeps 8-bit *activation*
+  compute; FP8 checkpoints fall back to weight-only W8A16 on those GPUs.
+- Pick INT4 only when halving weight memory again matters more than
+  activation compute, e.g. fitting a model on one smaller GPU at low QPS.
+- Whichever scheme you pick, validate accuracy on your own tasks
+  (below) rather than assuming one scheme is universally closer to BF16.
+
+## Memory Sizing
+
+Budget weights, KV cache, and runtime overhead separately; W8A8 only
+shrinks the first term:
+
+- **Weights:** roughly 1 byte per quantized parameter, vs 2 bytes in
+  BF16. An 8B model therefore drops from ~16 GB to ~8 GB of quantized
+  weights, *plus* whatever stays unquantized: embeddings and the
+  `lm_head` ignored by the recipe above remain in BF16 (for a
+  128k-vocabulary 8B model each is roughly 0.5B parameters, ~1 GB), and
+  per-channel scales add a small overhead. Expect the checkpoint on
+  disk and in GPU memory to be noticeably more than exactly half the
+  BF16 size.
+- **KV cache:** unchanged by W8A8 weight/activation quantization. It
+  still scales with `--max-model-len`, batch size, layers, and KV heads,
+  and is usually what remains after weights shrink. If you need that
+  term smaller too, see [quantized KV cache](../quantized_kvcache.md).
+- **Headroom:** `--gpu-memory-utilization` (default 0.9) caps the
+  fraction of GPU memory vLLM uses for weights plus KV cache. If a
+  BF16 model OOMs at load, INT8 typically frees enough for a useful KV
+  cache on the same card; if it OOMs only at long context or high
+  concurrency, the KV cache is the problem, not the weights.
+
+## Accuracy Acceptance Criteria
+
+Treat the GSM8K snippet above as a smoke test, not an acceptance gate:
+at `--limit 250`, sampling noise alone is on the order of a few
+percentage points, so small deltas are not measurable at that size.
+Before deploying a checkpoint you quantized (or one you downloaded):
+
+1. Run the *same* evaluation on the BF16 base model and the INT8
+   checkpoint: identical tasks, few-shot count, prompts, and
+   `add_bos_token` setting. Report the delta, not just the INT8 score.
+2. Use at least one task resembling your workload in addition to a
+   general benchmark; calibration mismatch shows up first on
+   out-of-distribution inputs.
+3. Set the gate in advance. As an illustrative starting point, many
+   teams accept a checkpoint that stays within ~1 percentage point of
+   BF16 on their primary task at full (or large-sample) evaluation and
+   shows no qualitative regressions on spot-checked generations;
+   tighten it for high-stakes use. This is a starting point, not a
+   guarantee for any given model.
+4. If the gate fails, first re-check calibration: more samples, data
+   closer to deployment traffic, and the correct chat template usually
+   matter more than switching schemes. Then re-evaluate; do not ship
+   on the strength of the 250-sample run.
+
+
 ## Best Practices
 
 - Start with 512 samples for calibration data (increase if accuracy drops)
@@ -144,3 +251,27 @@ lm_eval --model vllm \
 ## Troubleshooting and Support
 
 If you encounter any issues or have feature requests, please open an issue on the [vllm-project/llm-compressor](https://github.com/vllm-project/llm-compressor/issues) GitHub repository.
+
+Common deployment issues:
+
+- **Unsupported GPU / kernel errors at startup:** INT8 W8A8 is not
+  supported on Blackwell (compute capability >= 10.0); use FP8 there.
+  Confirm the GPU architecture before debugging the checkpoint.
+- **Model loads but runs at BF16-like speed:** check the startup log
+  for an activation-quantization fallback warning. vLLM can fall back
+  to a weight-only kernel that keeps INT8 weights but runs activations
+  in 16-bit; set `VLLM_STRICT_QUANT_SCHEME=1` to forbid that fallback
+  and fail startup instead. Also confirm you served a `w8a8`
+  checkpoint, not a `w8a16` (weight-only) one, and that its
+  `config.json` contains the `quantization_config` shown above.
+- **OOM despite the smaller checkpoint:** weights halved, KV cache did
+  not. Reduce `--max-model-len` or concurrency, or lower
+  `--gpu-memory-utilization` if other processes share the GPU.
+- **Accuracy well below the BF16 baseline:** verify the `bos` token
+  handling noted above, then revisit calibration data and sample count
+  before changing the recipe. Compare against BF16 with identical
+  evaluation settings so the delta is attributable to quantization.
+- **No speedup at low concurrency:** single-stream decode is often
+  memory-bandwidth bound, so gains are typically larger in prefill and
+  batched serving. Benchmark at your production batch sizes before
+  concluding INT8 does not help.
