@@ -154,6 +154,45 @@ In this guide, we demonstrate manual deployment using the [`rednote-hilab/dots.o
 !!! note
     You can adjust the **container settings** (Container URI, Container Arguments) from the Inference Endpoints UI and press **Update Endpoint**. This redeploys the endpoint with the updated container configuration. Changes to the model itself require creating a new endpoint or redeploying with a different model. For example, for this demo, you may need to update the Container URI to the nightly image (`vllm/vllm-openai:nightly`) and add the `--trust-remote-code` flag in the container arguments.
 
+## Sizing the Endpoint: GPU Choice and Container Arguments
+
+The three methods above pick a GPU and a container, but they do not say how those two choices interact. On Inference Endpoints you can pass any vLLM engine argument as a container argument (see the [Inference Endpoints vLLM engine docs](https://huggingface.co/docs/inference-endpoints/en/engines/vllm)), and updating the container arguments redeploys the endpoint. Treat GPU choice and container arguments as one sizing decision, in this order:
+
+1. **Fit the weights first.** The GPU(s) must hold the model weights plus room for the KV cache. If the model does not fit on one GPU, pick a multi-GPU instance: by default Inference Endpoints sets `tensor_parallel_size` to the number of GPUs on the instance and `data_parallel_size` to 1, sharding one copy of the model across all GPUs. If the model fits on fewer GPUs than the instance provides, lowering tensor parallelism and raising data parallelism (`tensor_parallel_size` x `data_parallel_size` = total GPUs) runs independent copies for throughput, at the cost of less KV-cache memory per copy.
+2. **Cap `--max-model-len` to what you actually serve.** This is the maximum prompt-plus-output length for a single request, and it defaults to the model's configured context length. A long default context reserves KV-cache capacity that could otherwise serve concurrent requests, and startup can fail if the KV cache cannot fit even one sequence of that length. Setting it to your real workload maximum (for example `--max-model-len 16384`) is usually the single most effective change on a smaller GPU; raise it only when requests genuinely need the context and the GPU has memory to spare.
+3. **Tune `--gpu-memory-utilization` last, and cautiously.** This fraction of GPU memory is what vLLM budgets for weights, activations, and KV cache; raising it grows the KV cache but leaves less headroom and can OOM if runtime memory exceeds the profiled peak. Lower it if startup OOMs or the endpoint restarts under load; do not raise it to compensate for a GPU that is simply too small for the weights plus your `--max-model-len` — that is a GPU-choice problem, not a utilization problem.
+
+For example, container arguments for a model that fits on one GPU but ships a very long default context might look like (illustrative values, not a recommendation for any specific model/GPU):
+
+```text
+--max-model-len 16384 --gpu-memory-utilization 0.90 --enable-prefix-caching
+```
+
+### Prefix caching and cold starts
+
+Prefix caching reuses KV-cache blocks for requests that share a prompt prefix (a fixed system prompt, tool definitions, or a repeated document template), which is common in chat and RAG workloads. Whether it is already on depends on the vLLM version in the container image, so passing `--enable-prefix-caching` explicitly makes the intent clear; check the endpoint logs after redeploying to confirm the setting took effect. Cached prefixes live in the replica's GPU memory: they are not shared across replicas and do not survive a restart.
+
+That interacts directly with scale-to-zero. With scale-to-zero enabled (minimum replicas 0; idle timeout 1 hour by default), an idle endpoint scales to zero replicas and is not billed, but the next request pays a cold start — a new replica must start and load the model, which can take a few minutes depending on the model, and the proxy returns `503` while it initializes unless the request carries an `X-Scale-Up-Timeout` header (for example `X-Scale-Up-Timeout: 600`) to hold the request until a replica is ready. A cold replica also starts with an empty prefix cache, so the first requests after a scale-up re-pay the full prefill cost for shared prefixes. If your application cannot tolerate that latency, keep the minimum replica count at 1 or higher instead of scaling to zero. See the [Inference Endpoints autoscaling docs](https://huggingface.co/docs/inference-endpoints/guides/autoscaling) for replica, scale-to-zero, and autoscaling-strategy settings; for vLLM endpoints the inference-load strategy can scale on KV-cache utilization and waiting requests rather than GPU utilization alone.
+
+### Verify the deployment
+
+After creating or updating an endpoint, verify what is actually being served before pointing clients at it. List the served models (append `/v1` to the deployment URL as in the methods above):
+
+```bash
+curl "$DEPLOYMENT_URL/v1/models" \
+  -H "Authorization: Bearer $HF_TOKEN"
+```
+
+Use the `id` returned by `/v1/models` as the `model` value in chat/completion requests. By default this is the Hub model id; if you set `--served-model-name` in the container arguments, the served name replaces it, and requests using the Hub id will fail — `/v1/models` is how you confirm which name is live. Then send one small chat completion with that model name and check for a streamed/non-empty response. Note that a `503` from a scaled-to-zero endpoint during this check usually means a replica is still initializing (see above), not that the deployment is misconfigured; retry, or send the `X-Scale-Up-Timeout` header, before changing container arguments.
+
+| Symptom | Likely lever |
+| --- | --- |
+| Startup fails / OOM before serving | Larger GPU or multi-GPU instance; lower `--max-model-len`; then lower `--gpu-memory-utilization` |
+| Serves, but very few concurrent requests | Lower `--max-model-len` to free KV cache; larger GPU; more replicas |
+| First request after idle is slow or `503` | Scale-to-zero cold start: `X-Scale-Up-Timeout` header, or minimum replicas >= 1 |
+| Repeated long system prompts are slow | `--enable-prefix-caching`; expect a cold prefix cache after every scale-up/restart |
+| `model` not found errors | Check `/v1/models`; align client `model` with `--served-model-name` if set |
+
 ## Advanced Deployment Details
 
 With the [Transformers modeling backend integration](https://blog.vllm.ai/2025/04/11/transformers-backend.html), vLLM now offers Day 0 support for any model compatible with `transformers`. This means you can deploy such models immediately, leveraging vLLM’s optimized inference without additional backend modifications.
